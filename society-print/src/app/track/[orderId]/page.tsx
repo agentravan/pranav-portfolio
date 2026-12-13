@@ -129,7 +129,7 @@ export default function TrackPage() {
         });
         const data = await res.json();
         if (!res.ok) {
-          if (res.status === 401 || res.status === 423 || res.status === 404) {
+          if (res.status === 401 || res.status === 423) {
             try { localStorage.removeItem(pinKey); } catch {}
             setPin("");
           }
@@ -166,26 +166,28 @@ export default function TrackPage() {
     else setLoading(false);
   }, [orderId, pinKey, fetchOrder]);
 
-  // Supabase Realtime: DB trigger broadcasts {status} on topic order:<id> (no PII)
+  // Supabase Realtime: DB trigger broadcasts on topic order:<id>. Public broadcasts can be
+  // spoofed by any anon client, so a message is ONLY a hint to refetch the authoritative
+  // status from /api/track (PIN-protected). Debounced to stop broadcast-flood abuse.
+  const refetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (!pin || !order) return;
     const ch = sb
       .channel(`order:${orderId}`, { config: { broadcast: { self: false } } })
-      .on("broadcast", { event: "status" }, ({ payload }) => {
-        const next = payload?.status as OrderStatus | undefined;
-        if (!next) return;
-        if (statusRef.current !== "ready" && next === "ready") {
-          chime();
-          setReadyFlash(true);
-        }
-        statusRef.current = next;
-        setOrder((o) => (o ? { ...o, status: next } : o));
+      .on("broadcast", { event: "status" }, () => {
+        if (refetchTimer.current) return;
+        refetchTimer.current = setTimeout(() => {
+          refetchTimer.current = null;
+          fetchOrder(pin, true);
+        }, 1500);
       })
       .subscribe((s) => setLive(s === "SUBSCRIBED"));
     return () => {
+      if (refetchTimer.current) clearTimeout(refetchTimer.current);
+      refetchTimer.current = null;
       sb.removeChannel(ch);
     };
-  }, [sb, orderId, pin, order?.id, chime]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [sb, orderId, pin, order?.id, fetchOrder]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Fallback poll (if websocket drops / tab sleeps) + countdown ticker
   useEffect(() => {

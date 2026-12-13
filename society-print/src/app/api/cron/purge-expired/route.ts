@@ -1,46 +1,21 @@
-import { NextResponse } from "next/server";
-import { getServiceClient } from "@/lib/supabase";
-import { isCronAuthorized, processPurgeQueue, purgeOrphanUploads } from "@/lib/server-utils";
+import { getServiceClient } from "@/lib/server/supabase-admin";
+import { HttpError, isCronAuthorized, json, route } from "@/lib/server/security";
+import { purgeExpired } from "@/lib/server/purge";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 30;
+export const maxDuration = 60;
 
 /**
- * 48-hour hard purge (DPDP storage limitation).
- * Called by Vercel Cron (GET, daily on Hobby) and Supabase pg_cron + pg_net (POST, hourly).
+ * 48-hour hard purge (DPDP storage limitation). Removes expired rows, their files,
+ * orphan uploads and stale rate-limit rows.
+ * Callers: Vercel Cron (GET, auto Bearer CRON_SECRET) and Supabase pg_cron + pg_net (POST, hourly).
  */
-async function run(req: Request) {
-  if (!isCronAuthorized(req)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+const handler = route(async (req) => {
+  if (!isCronAuthorized(req)) throw new HttpError(401, "Unauthorized");
+  const result = await purgeExpired(getServiceClient());
+  return json({ ok: true, ...result, at: new Date().toISOString() });
+});
 
-  const sb = getServiceClient();
-  try {
-    const { data: deleted, error } = await sb
-      .from("orders")
-      .delete()
-      .lt("expires_at", new Date().toISOString())
-      .select("id");
-    if (error) throw new Error(`Row purge failed: ${error.message}`);
-
-    let files = 0;
-    for (let i = 0; i < 10; i++) {
-      const n = await processPurgeQueue(sb);
-      files += n;
-      if (n < 500) break;
-    }
-    const orphans = await purgeOrphanUploads(sb);
-
-    return NextResponse.json({
-      ok: true,
-      rowsDeleted: deleted?.length ?? 0,
-      filesDeleted: files,
-      orphanUploadsDeleted: orphans,
-      at: new Date().toISOString(),
-    });
-  } catch (e) {
-    return NextResponse.json({ ok: false, error: (e as Error).message }, { status: 500 });
-  }
-}
-
-export const GET = run;
-export const POST = run;
+export const GET = handler;
+export const POST = handler;

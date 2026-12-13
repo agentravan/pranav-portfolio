@@ -1,75 +1,42 @@
-import { NextResponse } from "next/server";
-import { PDFDocument } from "pdf-lib";
-import { ALLOWED_TYPES, BUCKET, MAX_FILE_BYTES, getServiceClient } from "@/lib/supabase";
-import { generatePin, hashPin } from "@/lib/server-utils";
-import { notifyAdmin } from "@/lib/notify";
+import { ALLOWED_TYPES, BUCKET, MAX_FILE_BYTES } from "@/lib/supabase";
+import { getServiceClient } from "@/lib/server/supabase-admin";
+import { HttpError, assertSameOrigin, ipKey, json, parse, rateLimit, readJson, route } from "@/lib/server/security";
+import { OrderSchema } from "@/lib/server/validation";
+import { verifyTicket } from "@/lib/server/upload-ticket";
+import { inspectFile, safeFileName } from "@/lib/server/file-validate";
+import { generatePin, hashPin } from "@/lib/server/pin";
+import { notifyAdmin } from "@/lib/server/notify";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
-const PATH_RE = /^uploads\/[0-9a-f-]{36}\.(pdf|jpg|jpeg|png|docx)$/;
-const bad = (error: string, status = 400) => NextResponse.json({ error }, { status });
-const clean = (v: unknown, max: number) =>
-  String(v ?? "")
-    .replace(/[\u0000-\u001F\u007F<>]/g, "")
-    .trim()
-    .slice(0, max);
+export const POST = route(async (req) => {
+  assertSameOrigin(req);
+  const b = parse(OrderSchema, await readJson(req, 4096));
+  await rateLimit(`orders:ip:${ipKey(req)}`, 10, 3600);
 
-export async function POST(req: Request) {
-  let b: Record<string, unknown>;
-  try {
-    b = await req.json();
-  } catch {
-    return bad("Invalid request");
-  }
-
-  if (b.website) return bad("Rejected"); // honeypot
-  if (b.consent !== true) return bad("DPDP consent is required");
-
-  const customer_name = clean(b.name, 60);
-  const flat_no = clean(b.flatNo, 20).toUpperCase();
-  const phone = String(b.phone ?? "").replace(/\D/g, "").slice(-10);
-  const file_path = String(b.filePath ?? "");
-  const file_name = clean(b.fileName, 200) || "document";
-  const file_mime = String(b.fileMime ?? "");
-  const color_mode = b.colorMode === "color" ? "color" : "bw";
-  const sides = b.sides === "double" ? "double" : "single";
-  const copies = Math.trunc(Number(b.copies));
-  let pages = Math.trunc(Number(b.pages));
-  const binding = b.binding === true;
-  const notes = clean(b.notes, 300) || null;
-  const payment_method = b.paymentMethod === "online" ? "online" : "pickup";
-  const payment_ref = payment_method === "online" ? String(b.paymentRef ?? "").replace(/\s/g, "") : null;
-
-  if (customer_name.length < 2) return bad("Enter your name");
-  if (!flat_no) return bad("Enter flat number");
-  if (!/^[6-9]\d{9}$/.test(phone)) return bad("Enter a valid 10-digit Indian mobile number");
-  if (!PATH_RE.test(file_path)) return bad("Invalid file reference");
-  if (!ALLOWED_TYPES[file_mime]) return bad("Unsupported file type");
-  if (!Number.isFinite(copies) || copies < 1 || copies > 100) return bad("Copies must be 1–100");
-  if (!Number.isFinite(pages) || pages < 1 || pages > 2000) return bad("Pages must be 1–2000");
-  if (payment_method === "online" && !/^[A-Za-z0-9]{6,30}$/.test(payment_ref || ""))
-    return bad("Enter a valid UPI UTR / reference number");
+  const ext = ALLOWED_TYPES[b.fileMime].ext;
+  if (!b.filePath.endsWith(`.${ext}`) || !verifyTicket(b.ticket, b.filePath, b.fileMime))
+    throw new HttpError(400, "Upload expired or invalid. Please re-upload your file.");
 
   const sb = getServiceClient();
+  const reject = async (msg: string): Promise<never> => {
+    await sb.storage.from(BUCKET).remove([b.filePath]);
+    throw new HttpError(400, msg);
+  };
 
-  // Verify uploaded object exists in private bucket & re-derive page count server-side
-  const { data: blob, error: dlErr } = await sb.storage.from(BUCKET).download(file_path);
-  if (dlErr || !blob) return bad("Uploaded file not found. Please re-upload.");
-  if (blob.size > MAX_FILE_BYTES) return bad("File exceeds 25MB");
-  const file_size = blob.size;
+  const { data: blob, error: dlErr } = await sb.storage.from(BUCKET).download(b.filePath);
+  if (dlErr || !blob) throw new HttpError(400, "Uploaded file not found. Please re-upload.");
+  if (blob.size < 1 || blob.size > MAX_FILE_BYTES) await reject("File must be between 1 byte and 25 MB.");
+  const buf = Buffer.from(await blob.arrayBuffer());
 
-  if (file_mime === "application/pdf") {
-    try {
-      const pdf = await PDFDocument.load(await blob.arrayBuffer(), { ignoreEncryption: true, updateMetadata: false });
-      pages = pdf.getPageCount();
-    } catch {
-      /* keep client-declared pages for unparsable PDFs; admin verifies */
-    }
-  } else if (file_mime.startsWith("image/")) {
-    pages = 1;
-  }
+  const inspection = await inspectFile(buf, b.fileMime);
+  if (!inspection.ok) return await reject(inspection.reason);
+
+  const pages = inspection.pages ?? b.pages;
+  const pagesVerified = inspection.pages !== null;
+  if (pages * b.copies > 5000) await reject("Order too large (max 5000 printed pages).");
 
   const id = crypto.randomUUID();
   const pin = generatePin();
@@ -78,39 +45,34 @@ export async function POST(req: Request) {
     .from("orders")
     .insert({
       id,
-      customer_name,
-      flat_no,
-      phone,
-      file_path,
-      file_name,
-      file_mime,
-      file_size,
+      customer_name: b.name,
+      flat_no: b.flatNo,
+      phone: b.phone,
+      file_path: b.filePath,
+      file_name: safeFileName(b.fileName, ext),
+      file_mime: b.fileMime,
+      file_size: buf.length,
       pages,
-      color_mode,
-      sides,
-      copies,
-      binding,
-      notes,
-      payment_method,
-      payment_ref,
+      pages_verified: pagesVerified,
+      color_mode: b.colorMode,
+      sides: b.sides,
+      copies: b.copies,
+      binding: b.binding,
+      notes: b.notes || null,
+      payment_method: b.paymentMethod,
+      payment_ref: b.paymentMethod === "online" ? b.paymentRef : null,
       pin_hash: hashPin(id, pin),
       consent_given: true,
     })
-    .select("id, flat_no, pages, copies, color_mode, sides, binding, amount, payment_method, payment_ref, expires_at")
+    .select("id, flat_no, pages, pages_verified, copies, color_mode, sides, binding, amount, payment_method, payment_ref")
     .single();
 
   if (error || !order) {
-    if (error?.code === "23505") return bad("This file is already attached to an order");
-    return bad("Could not place order. Please try again.", 500);
+    if (error?.code === "23505") throw new HttpError(409, "This upload is already attached to an order.");
+    throw new Error(`Order insert failed: ${error?.message}`);
   }
 
-  await notifyAdmin(order).catch(() => null);
+  await notifyAdmin({ ...order, amount: Number(order.amount) }).catch(() => null);
 
-  return NextResponse.json({
-    orderId: order.id,
-    pin,
-    amount: Number(order.amount),
-    pages: order.pages,
-    expiresAt: order.expires_at,
-  });
-}
+  return json({ orderId: order.id, pin, amount: Number(order.amount), pages: order.pages, pagesVerified }, 201);
+});

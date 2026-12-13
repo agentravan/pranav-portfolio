@@ -22,24 +22,22 @@ import {
   Wallet,
 } from "lucide-react";
 import PrivacyModal from "@/components/PrivacyModal";
-import { ALLOWED_TYPES, BUCKET, MAX_FILE_BYTES, getBrowserClient, type Settings } from "@/lib/supabase";
+import { ALLOWED_TYPES, BUCKET, MAX_FILE_BYTES, MIME, getBrowserClient, isAllowedMime, type AllowedMime, type Settings } from "@/lib/supabase";
 import { DEFAULT_RATES, calcPrice, inr, sheetsNeeded } from "@/lib/pricing";
 
-const EXT_TO_MIME: Record<string, string> = {
-  pdf: "application/pdf",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  png: "image/png",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+const EXT_TO_MIME: Record<string, AllowedMime> = {
+  pdf: MIME.pdf,
+  jpg: MIME.jpg,
+  jpeg: MIME.jpg,
+  png: MIME.png,
+  docx: MIME.docx,
 };
 
 const FALLBACK: Settings = {
-  id: 1,
   shop_name: "Society Print Desk",
   ...DEFAULT_RATES,
   upi_id: "",
   upi_name: "Society Print Desk",
-  updated_at: "",
 };
 
 function fmtSize(b: number) {
@@ -53,7 +51,7 @@ export default function HomePage() {
 
   const [settings, setSettings] = useState<Settings>(FALLBACK);
   const [file, setFile] = useState<File | null>(null);
-  const [mime, setMime] = useState("");
+  const [mime, setMime] = useState<AllowedMime | "">("");
   const [pages, setPages] = useState(1);
   const [pagesAuto, setPagesAuto] = useState(false);
   const [counting, setCounting] = useState(false);
@@ -81,7 +79,7 @@ export default function HomePage() {
 
   useEffect(() => {
     sb.from("settings")
-      .select("*")
+      .select("shop_name, bw_rate, color_rate, binding_rate, upi_id, upi_name")
       .eq("id", 1)
       .maybeSingle()
       .then(({ data }) => data && setSettings({ ...data, bw_rate: +data.bw_rate, color_rate: +data.color_rate, binding_rate: +data.binding_rate }));
@@ -115,7 +113,7 @@ export default function HomePage() {
     setError("");
     if (!f) return;
     const ext = (f.name.split(".").pop() || "").toLowerCase();
-    const m = ALLOWED_TYPES[f.type] ? f.type : EXT_TO_MIME[ext] || "";
+    const m: AllowedMime | "" = isAllowedMime(f.type) ? f.type : EXT_TO_MIME[ext] || "";
     if (!m) return setError("Only PDF, JPG, PNG or DOCX files are allowed.");
     if (f.size > MAX_FILE_BYTES) return setError("File is larger than 25 MB.");
     if (f.size === 0) return setError("This file is empty.");
@@ -164,13 +162,21 @@ export default function HomePage() {
     setSubmitting(true);
     setError("");
     try {
-      setStep("Uploading securely…");
-      const ext = ALLOWED_TYPES[mime].ext;
-      const filePath = `uploads/${crypto.randomUUID()}.${ext}`;
-      const { error: upErr } = await sb.storage.from(BUCKET).upload(filePath, file, {
+      if (!mime) throw new Error("Unsupported file type.");
+      setStep("Securing upload…");
+      const urlRes = await fetch("/api/upload-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mime, size: file.size }),
+      });
+      const up = await urlRes.json().catch(() => ({}));
+      if (!urlRes.ok) throw new Error(up.error || "Could not start upload.");
+
+      setStep("Uploading…");
+      const filePath: string = up.path;
+      const { error: upErr } = await sb.storage.from(BUCKET).uploadToSignedUrl(filePath, up.token, file, {
         contentType: mime,
         upsert: false,
-        cacheControl: "0",
       });
       if (upErr) throw new Error("Upload failed. Check your connection and try again.");
 
@@ -183,6 +189,7 @@ export default function HomePage() {
           flatNo: flatNo.trim(),
           phone,
           filePath,
+          ticket: up.ticket,
           fileName: file.name,
           fileMime: mime,
           pages,
@@ -212,7 +219,7 @@ export default function HomePage() {
     }
   }
 
-  const FileIcon = mime.startsWith("image/") ? ImageIcon : FileText;
+  const FileIcon = mime && mime.startsWith("image/") ? ImageIcon : FileText;
 
   return (
     <main className="mx-auto max-w-5xl px-4 pb-28 pt-5 sm:pt-8 lg:pb-10">
@@ -271,7 +278,7 @@ export default function HomePage() {
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-semibold">{file.name}</p>
                   <p className="text-xs text-slate-500">
-                    {fmtSize(file.size)} · {ALLOWED_TYPES[mime]?.label}
+                    {fmtSize(file.size)} · {mime ? ALLOWED_TYPES[mime].label : ""}
                     {counting ? " · counting pages…" : pagesAuto ? ` · ${pages} page${pages > 1 ? "s" : ""} detected` : ""}
                   </p>
                 </div>

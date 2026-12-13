@@ -1,57 +1,55 @@
-import { NextResponse } from "next/server";
-import { getServiceClient, shortCode } from "@/lib/supabase";
-import { checkOrderPin, eraseOrder } from "@/lib/server-utils";
+import { shortCode } from "@/lib/supabase";
+import { getServiceClient } from "@/lib/server/supabase-admin";
+import { HttpError, assertSameOrigin, ipKey, json, parse, rateLimit, readJson, route } from "@/lib/server/security";
+import { TrackSchema } from "@/lib/server/validation";
+import { verifyOrderPin } from "@/lib/server/pin";
+import { eraseOrder } from "@/lib/server/purge";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const noStore = { "Cache-Control": "no-store, max-age=0" };
-
-async function parse(req: Request) {
-  const b = await req.json().catch(() => ({}));
-  return { orderId: String(b?.orderId || ""), pin: String(b?.pin || "") };
-}
-
-/** Fetch own order (orderId + PIN). */
-export async function POST(req: Request) {
-  const { orderId, pin } = await parse(req);
+async function authorise(req: Request) {
+  assertSameOrigin(req);
+  const { orderId, pin } = parse(TrackSchema, await readJson(req, 256));
+  await rateLimit(`track:ip:${ipKey(req)}`, 40, 600);
+  await rateLimit(`track:order:${orderId}`, 20, 600);
   const sb = getServiceClient();
-  const res = await checkOrderPin(sb, orderId, pin);
-  if (!res.ok) return NextResponse.json({ error: res.error }, { status: res.status, headers: noStore });
-  const o = res.order as typeof res.order & { amount: number };
-  return NextResponse.json(
-    {
-      id: o.id,
-      code: shortCode(o.id),
-      status: o.status,
-      flatNo: o.flat_no,
-      fileName: o.file_name,
-      pages: o.pages,
-      copies: o.copies,
-      colorMode: o.color_mode,
-      sides: o.sides,
-      binding: o.binding,
-      amount: Number(o.amount),
-      paymentMethod: o.payment_method,
-      paymentVerified: o.payment_verified,
-      createdAt: o.created_at,
-      updatedAt: o.updated_at,
-      expiresAt: o.expires_at,
-    },
-    { headers: noStore }
-  );
+  await verifyOrderPin(sb, orderId, pin);
+  return { sb, orderId };
 }
 
-/** DPDP Right to Erasure — instant delete of file + record (orderId + PIN). */
-export async function DELETE(req: Request) {
-  const { orderId, pin } = await parse(req);
-  const sb = getServiceClient();
-  const res = await checkOrderPin(sb, orderId, pin);
-  if (!res.ok) return NextResponse.json({ error: res.error }, { status: res.status, headers: noStore });
-  try {
-    await eraseOrder(sb, res.order.id, res.order.file_path);
-    return NextResponse.json({ ok: true, erasedAt: new Date().toISOString() }, { headers: noStore });
-  } catch {
-    return NextResponse.json({ error: "Erasure failed. Try again." }, { status: 500, headers: noStore });
-  }
-}
+/** Fetch own order (orderId + PIN). Returns only non-sensitive fields; no phone, no file path. */
+export const POST = route(async (req) => {
+  const { sb, orderId } = await authorise(req);
+  const { data: o, error } = await sb
+    .from("orders")
+    .select("id, status, flat_no, file_name, pages, copies, color_mode, sides, binding, amount, payment_method, payment_verified, created_at, expires_at")
+    .eq("id", orderId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!o) throw new HttpError(401, "Order ID or PIN is incorrect, or the order has been deleted.");
+  return json({
+    id: o.id,
+    code: shortCode(o.id),
+    status: o.status,
+    flatNo: o.flat_no,
+    fileName: o.file_name,
+    pages: o.pages,
+    copies: o.copies,
+    colorMode: o.color_mode,
+    sides: o.sides,
+    binding: o.binding,
+    amount: Number(o.amount),
+    paymentMethod: o.payment_method,
+    paymentVerified: o.payment_verified,
+    createdAt: o.created_at,
+    expiresAt: o.expires_at,
+  });
+});
+
+/** DPDP Right to Erasure — deletes DB row AND storage object immediately (orderId + PIN). */
+export const DELETE = route(async (req) => {
+  const { sb, orderId } = await authorise(req);
+  await eraseOrder(sb, orderId);
+  return json({ ok: true, erasedAt: new Date().toISOString() });
+});
